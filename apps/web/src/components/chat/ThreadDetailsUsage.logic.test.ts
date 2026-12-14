@@ -8,7 +8,11 @@ import {
 } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { poolSources, resolveThreadDetailsLimits } from "./ThreadDetailsUsage.logic";
+import {
+  poolSources,
+  resolveThreadDetailsLimits,
+  resolveThreadHttpQuotas,
+} from "./ThreadDetailsUsage.logic";
 
 const now = Date.parse("2026-10-30T12:00:00.000Z");
 const checkedAt = "2026-10-30T11:59:00.000Z";
@@ -37,6 +41,30 @@ const unsupported: ServerProviderUsageLimits = {
   windows: [],
   unavailable: { reason: "unsupported" },
 };
+
+it("binds a command allowance to the selected instance only", () => {
+  const sources: UsageLimitSourceSnapshot[] = [
+    {
+      id: UsageLimitSourceId.make("local"),
+      kind: "command",
+      label: "Shared",
+      checkedAt,
+      accounts: [],
+      quotaAccounts: [
+        {
+          id: "work",
+          label: "Work",
+          providerInstanceId: instanceId,
+          windows: limitsAt(35).windows,
+        },
+      ],
+    },
+  ];
+  expect(resolveThreadHttpQuotas(instanceId, sources)).toMatchObject([
+    { accountLabel: "Work", window: { usedPercent: 35 } },
+  ]);
+  expect(resolveThreadHttpQuotas(ProviderInstanceId.make("other"), sources)).toEqual([]);
+});
 
 function claudeInstance(usageLimits: ServerProviderUsageLimits): ServerProvider {
   return {

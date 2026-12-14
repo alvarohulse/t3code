@@ -1,4 +1,5 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
   DEFAULT_SERVER_SETTINGS,
@@ -22,7 +23,9 @@ import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
@@ -31,10 +34,15 @@ import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientResponse } from "effect/http";
 
 import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
+import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as UsageLimitSources from "./UsageLimitSources.ts";
 
 const encodeConfigEvent = Schema.encodeSync(ServerConfigStreamEvent);
+const testHost = ServerConfig.layerTest(process.cwd(), { prefix: "quota-command-" }).pipe(
+  Layer.provideMerge(NodeServices.layer),
+  Layer.merge(NodeCrypto.layer),
+);
 
 it.effect("keeps malformed source URLs encodable for config subscribers", () =>
   Effect.gen(function* () {
@@ -116,9 +124,71 @@ it.effect("keeps malformed source URLs encodable for config subscribers", () =>
         HttpClient.HttpClient,
         HttpClient.make(() => Effect.die("Unexpected network request")),
       ),
-      NodeCrypto.layer,
+      testHost,
     ]),
   ),
+);
+
+it.live(
+  "reads only a local quota executable and rejects failures without exposing its output",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { stateDir } = yield* ServerConfig.ServerConfig;
+      const config = path.join(stateDir, "usage-command.json");
+      const executable = path.join(stateDir, "quota with spaces");
+      const accounts = [
+        {
+          id: "plan",
+          label: "Plan",
+          providerInstanceId: "work-codex",
+          windows: [{ id: "monthly", label: "Monthly", kind: "monthly", usedPercent: 60 }],
+        },
+      ];
+      const writeCommand = (exit: number) =>
+        fs.writeFileString(
+          executable,
+          `#!/bin/sh\necho 'private' >&2\necho '${JSON.stringify({ version: 1, accounts })}'\nexit ${exit}\n`,
+          { mode: 0o700 },
+        );
+      const sources = yield* UsageLimitSources.make;
+      yield* sources.refresh;
+      expect(yield* sources.current).toEqual([]);
+      yield* writeCommand(0);
+      yield* fs.writeFileString(config, JSON.stringify({ label: "Shared", executable }));
+      yield* sources.refresh;
+      const [snapshot] = yield* sources.current;
+      expect(snapshot).toMatchObject({
+        kind: "command",
+        label: "Shared",
+        accounts: [],
+        quotaAccounts: accounts,
+      });
+      expect(JSON.stringify(snapshot)).not.toContain(executable);
+      yield* writeCommand(1);
+      yield* sources.refresh;
+      const [failed] = yield* sources.current;
+      expect(failed?.error).toBe("Could not read the local quota command.");
+      expect(failed?.quotaAccounts).toBeUndefined();
+      yield* fs.remove(config);
+      yield* sources.refresh;
+      expect(yield* sources.current).toEqual([]);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide([
+        testHost,
+        ServerSettings.layerTest({}),
+        Layer.mock(SecretResolver.SecretResolver)({}),
+        Layer.mock(BackgroundPolicy.BackgroundPolicy)({
+          shouldRunScopeWork: () => Effect.succeed(false),
+        }),
+        Layer.succeed(
+          HttpClient.HttpClient,
+          HttpClient.make(() => Effect.die("Unexpected network request")),
+        ),
+      ]),
+    ),
 );
 
 it.effect("publishes validated HTTP quotas as display-only accounts", () => {
@@ -194,7 +264,7 @@ it.effect("publishes validated HTTP quotas as display-only accounts", () => {
         shouldRunScopeWork: () => Effect.succeed(false),
       }),
       Layer.succeed(HttpClient.HttpClient, client),
-      NodeCrypto.layer,
+      testHost,
     ]),
   );
 });
@@ -244,7 +314,7 @@ it.effect("names an anonymous HTTP quota source by its exact path", () =>
           ),
         ),
       ),
-      NodeCrypto.layer,
+      testHost,
     ]),
   ),
 );
@@ -310,7 +380,7 @@ it.effect("reads a management key from its secret provider", () => {
           }),
         ),
       ),
-      NodeCrypto.layer,
+      testHost,
     ]),
   );
 });
@@ -624,7 +694,7 @@ it.effect(
           invalidate: () => Effect.void,
         }),
         Layer.succeed(HttpClient.HttpClient, client),
-        NodeCrypto.layer,
+        testHost,
       ]),
     );
   },
@@ -710,7 +780,7 @@ it.effect(
           invalidate: () => Effect.void,
         }),
         Layer.succeed(HttpClient.HttpClient, client),
-        NodeCrypto.layer,
+        testHost,
       ]),
     );
   },
@@ -806,7 +876,7 @@ it.effect(
           invalidate: () => Effect.void,
         }),
         Layer.succeed(HttpClient.HttpClient, client),
-        NodeCrypto.layer,
+        testHost,
       ]),
     );
   },

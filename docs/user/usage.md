@@ -79,3 +79,9 @@ Open **Settings → Providers → Usage providers → Add HTTP source** with a G
 ```
 
 `kind` is `session`, `weekly`, `monthly`, or `other`. Setting `providerInstanceId` binds the quota windows to that instance's thread details card.
+
+## Read quotas from a local command
+
+On the server, create `<t3-home>/userdata/usage-command.json` with, for example, `{ "label": "Work", "executable": "~/scripts/work-quota" }`. This is a local file, not a setting clients can edit. Use a trusted executable with an absolute or `~/` path. It runs as the server user with no arguments or shell on startup and each provider refresh, including automatic refreshes.
+
+Print the same JSON as an HTTP quota source to stdout and exit successfully within 10 seconds. Only include account labels and balances you want connected clients to see. Nonzero exits, invalid responses and output over 1 MiB report an unavailable quota. Remove the file and refresh to stop using it.

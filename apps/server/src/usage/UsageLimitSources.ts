@@ -1,6 +1,7 @@
 import {
   DEFAULT_PROVIDER_HEALTH_REFRESH_INTERVAL,
   HttpQuotaResponse,
+  TrimmedNonEmptyString,
   UsageLimitSourceError,
   type UsageLimitSourceConsumeResetCreditInput,
   type ProviderConsumeResetCreditResult,
@@ -8,25 +9,30 @@ import {
   type ServerSettings,
   UsageLimitSourceConfig,
   settingsSecretLiteral,
-  type UsageLimitSourceId,
+  UsageLimitSourceId,
   type UsageLimitSourceSnapshot,
 } from "@t3tools/contracts";
+import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveServerBackgroundActivitySettings } from "@t3tools/shared/backgroundActivitySettings";
 import { hubRoutes } from "@t3tools/shared/usageLimits";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as PubSub from "effect/PubSub";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
-import * as HttpClientError from "effect/http/HttpClientError";
 import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
+import * as ServerConfig from "../config.ts";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 import * as SecretResolverLayer from "../secrets/SecretResolver.ts";
 import { resolveSettingsSecrets } from "../secrets/settingsSecretValue.ts";
@@ -34,22 +40,16 @@ import * as Settings from "../serverSettings.ts";
 import { windowLimitsModel } from "../provider/claudeUsageLimits.ts";
 import { makeCliproxyApi } from "./cliproxyApi.ts";
 
-const decodeHttpQuotaJson = Schema.decodeUnknownEffect(Schema.fromJsonString(HttpQuotaResponse));
-const decodeHttpQuotaResponse = Effect.fn("UsageLimitSources.decodeHttpQuotaResponse")(function* (
-  response: HttpClientResponse.HttpClientResponse,
+const decodeQuotaJson = Schema.decodeUnknownEffect(Schema.fromJsonString(HttpQuotaResponse));
+const decodeQuota = Effect.fn("UsageLimitSources.decodeQuota")(function* <E>(
+  stream: Stream.Stream<Uint8Array, E>,
 ) {
   let bytes = 0;
-  const text = yield* response.stream.pipe(
+  const text = yield* stream.pipe(
     Stream.mapEffect((chunk) => {
       bytes += chunk.byteLength;
       return bytes > 1024 * 1024
-        ? Effect.fail(
-            new HttpClientError.DecodeError({
-              request: response.request,
-              response,
-              description: "HTTP quota response exceeds 1 MiB.",
-            }),
-          )
+        ? Effect.fail(new UsageLimitSourceError({ detail: "Quota response exceeds 1 MiB." }))
         : Effect.succeed(chunk);
     }),
     Stream.decodeText(),
@@ -58,7 +58,67 @@ const decodeHttpQuotaResponse = Effect.fn("UsageLimitSources.decodeHttpQuotaResp
       (text, chunk) => text + chunk,
     ),
   );
-  return yield* decodeHttpQuotaJson(text);
+  return yield* decodeQuotaJson(text);
+});
+
+// Only a local file can opt in. No path, argument or environment comes from client settings.
+const decodeCommand = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(
+    Schema.Struct({
+      label: TrimmedNonEmptyString,
+      executable: TrimmedNonEmptyString,
+    }),
+  ),
+);
+const makeLocalQuota = Effect.gen(function* () {
+  const { stateDir } = yield* ServerConfig.ServerConfig;
+  const path = yield* Path.Path;
+  const fs = yield* FileSystem.FileSystem;
+  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const home = yield* HostProcess.HomeDirectory;
+  const file = path.join(stateDir, "usage-command.json");
+  return Effect.fn("UsageLimitSources.readLocalQuota")(function* (id: UsageLimitSourceId) {
+    const config = yield* fs
+      .readFileString(file)
+      .pipe(Effect.flatMap(decodeCommand), Effect.result);
+    const base = {
+      id,
+      kind: "command",
+      checkedAt: DateTime.formatIso(yield* DateTime.now),
+      accounts: [],
+    } as const;
+    if (config._tag === "Failure") {
+      if ("reason" in config.failure && config.failure.reason._tag === "NotFound") return undefined;
+      return { ...base, label: "Local quota", error: "Could not read usage-command.json." };
+    }
+    const { label, executable } = config.success;
+    const binary = expandHomePath(executable, home);
+    if (!path.isAbsolute(binary)) {
+      return { ...base, label, error: "Quota command requires an absolute path." };
+    }
+    const quota = yield* Effect.gen(function* () {
+      const child = yield* spawner.spawn(
+        ChildProcess.make(binary, [], {
+          cwd: home,
+          shell: false,
+          stdin: "ignore",
+          stderr: "ignore",
+          forceKillAfter: "1 second",
+        }),
+      );
+      const [response, code] = yield* Effect.all([decodeQuota(child.stdout), child.exitCode], {
+        concurrency: 2,
+      });
+      return code === 0 ? response : undefined;
+    }).pipe(
+      Effect.scoped,
+      Effect.timeout("10 seconds"),
+      Effect.orElseSucceed(() => undefined),
+    );
+    return quota
+      ? { ...base, label, quotaAccounts: quota.accounts }
+      : { ...base, label, error: "Could not read the local quota command." };
+  });
 });
 
 export class UsageLimitSources extends Context.Service<
@@ -174,6 +234,7 @@ export const make = Effect.gen(function* () {
   const settingsService = yield* Settings.ServerSettingsService;
   const secrets = yield* SecretResolver.SecretResolver;
   const backgroundPolicy = yield* BackgroundPolicy.BackgroundPolicy;
+  const readLocalQuota = yield* makeLocalQuota;
   const readManagementKey = Effect.fn("UsageLimitSources.readManagementKey")(function* (
     config: UsageLimitSourceConfig,
   ) {
@@ -232,7 +293,7 @@ export const make = Effect.gen(function* () {
         )
         .pipe(
           Effect.flatMap(HttpClientResponse.filterStatusOk),
-          Effect.flatMap(decodeHttpQuotaResponse),
+          Effect.flatMap((response) => decodeQuota(response.stream)),
           Effect.provideService(FetchHttpClient.RequestInit, { redirect: "error" }),
           Effect.timeout("10 seconds"),
           Effect.result,
@@ -277,12 +338,19 @@ export const make = Effect.gen(function* () {
     const entries = Object.entries(settings?.usageLimitSources ?? {}).filter(
       ([, config]) => config.enabled,
     );
-    const snapshots = yield* Effect.forEach(
-      entries,
-      ([id, config]) => readSource(id as UsageLimitSourceId, config),
-      { concurrency: "unbounded" },
+    let localId = "local-quota-command";
+    while (Object.hasOwn(settings?.usageLimitSources ?? {}, localId)) localId += "-";
+    const [snapshots, local] = yield* Effect.all(
+      [
+        Effect.forEach(entries, ([id, config]) => readSource(id as UsageLimitSourceId, config), {
+          concurrency: "unbounded",
+        }),
+        readLocalQuota(UsageLimitSourceId.make(localId)),
+      ],
+      { concurrency: 2 },
     );
-    yield* publish(keepLastGoodReadings(yield* Ref.get(stateRef), snapshots));
+    const next = local ? [...snapshots, local] : snapshots;
+    yield* publish(keepLastGoodReadings(yield* Ref.get(stateRef), next));
   }).pipe(refreshLock.withPermits(1), Effect.ignoreCause({ log: true }));
 
   // Shares the refresh lock so a stale in-flight read cannot overwrite a redemption.

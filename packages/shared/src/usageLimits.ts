@@ -349,7 +349,7 @@ export function collectHttpQuotaSources(presentations: Parameters<typeof collect
   >();
   for (const [environmentId, presentation] of presentations) {
     for (const source of presentation.serverConfig?.usageLimitSources ?? []) {
-      if (source.kind !== "http" || !source.quotaAccounts?.length) continue;
+      if (source.kind === "cliproxy" || !source.quotaAccounts?.length) continue;
       const key = hubIdentity(environmentId, source);
       const seen = sources.get(key);
       const environmentLabels = seen?.environmentLabels ?? new Set<string>();

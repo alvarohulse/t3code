@@ -5,6 +5,7 @@ import {
   ProviderInstanceId,
   type ServerProvider,
   UsageLimitSourceId,
+  type UsageLimitSourceSnapshot,
 } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
@@ -628,12 +629,12 @@ describe("pools", () => {
       "http://localhost:8320/quota",
       ["Laptop · Gateway", "Desktop · Gateway"],
     ],
+    ["a local command per environment", null, ["Laptop · Gateway", "Desktop · Gateway"]],
   ] as const)("shows %s", (_, endpoint, labels) => {
-    const quota = (at: string) => ({
+    const quota = (at: string): UsageLimitSourceSnapshot => ({
       ...source,
-      kind: "http" as const,
+      ...(endpoint === null ? { kind: "command" } : { kind: "http", endpoint }),
       label: "Gateway",
-      endpoint,
       checkedAt: at,
       accounts: [],
       quotaAccounts: [{ id: "a", label: at, windows: [window] }],

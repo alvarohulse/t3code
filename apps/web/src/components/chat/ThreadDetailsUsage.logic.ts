@@ -59,7 +59,7 @@ export function resolveThreadHttpQuotas(
 ) {
   if (providerInstanceId === null) return [];
   return sources.flatMap((source) =>
-    source.kind === "http"
+    source.kind !== "cliproxy"
       ? (source.quotaAccounts ?? []).flatMap((account) =>
           account.providerInstanceId === providerInstanceId
             ? account.windows.map((window) => ({
