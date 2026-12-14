@@ -18,6 +18,7 @@ Usage aggregates history across Codex, Claude Code, Grok Build, OpenCode, Antigr
 ## Custom model prices and filtering
 
 - In **Usage → Cost** or **Tokens**, use the environment and provider filters to choose which history to include. Open the environment menu and select **Model prices** to set prices per million tokens or map a model alias to another model. You can also click **Set price** on an unpriced model.
+- **Provider discounts**: Set `"usagePriceFactors": { "claude": 0.8, "codex": 0.9 }` in `<t3-home>/userdata/settings.json` to pay 80% and 90% of the respective estimated list costs. Factors from 0 to 1 apply to all history for that provider on this environment, including speed, context and cache rates. Explicit model prices and provider-reported costs take precedence. Remove a factor to return to list estimates.
 - **Filter models**: Add `usageModelFilter` to `<t3-home>/userdata/settings.json` (applied before **Map to**):
 
 ```json

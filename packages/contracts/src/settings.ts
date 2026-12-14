@@ -1721,6 +1721,13 @@ export const ServerSettings = Schema.Struct({
     Schema.withDecodingDefault(Effect.succeed({})),
   ),
 
+  usagePriceFactors: ForwardCompatibleOptional(
+    Schema.Record(
+      TrimmedNonEmptyString,
+      Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 1 })),
+    ),
+  ),
+
   usageModelAliases: Schema.Record(TrimmedNonEmptyString, TrimmedNonEmptyString).pipe(
     Schema.withDecodingDefault(Effect.succeed({})),
   ),

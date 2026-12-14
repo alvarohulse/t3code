@@ -73,6 +73,7 @@ export interface AggregateOptions {
   readonly untilDay: string;
   readonly rates: RateTable;
   readonly priceOverrides?: RateTable;
+  readonly priceFactors?: Readonly<Record<string, number>>;
   readonly modelAliases?: ReadonlyMap<string, string>;
   readonly rateModel?: (provider: UsageRecord["provider"], model: string) => string | undefined;
   readonly modelFilter?: UsageModelFilter;
@@ -182,7 +183,13 @@ export interface PreAggregatedFileRollup {
 
 export type PreAggregateOptions = Pick<
   AggregateOptions,
-  "timeZone" | "rates" | "priceOverrides" | "modelAliases" | "rateModel" | "modelFilter"
+  | "timeZone"
+  | "rates"
+  | "priceOverrides"
+  | "priceFactors"
+  | "modelAliases"
+  | "rateModel"
+  | "modelFilter"
 >;
 
 /**
@@ -246,7 +253,7 @@ export function preAggregateFileRecords(
       };
       buckets.set(key, entry);
     }
-    accumulateRecord(entry.bucket, record, options.rates, options.priceOverrides);
+    accumulateRecord(entry.bucket, record, options);
     if (record.sessionId.length > 0) entry.bucket.sessions.add(record.sessionId);
   }
   const result: PreAggregatedDayBucket[] = [];
@@ -279,10 +286,14 @@ export function makeUsageDayFormatter(timeZone: string): (timestampMs: number) =
 function accumulateRecord(
   bucket: MutableBucket,
   record: UsageRecord,
-  rates: RateTable,
-  priceOverrides?: RateTable,
+  options: PreAggregateOptions,
 ): void {
-  const priced = priceUsageWithCacheSavings(rates, record, priceOverrides);
+  const priced = priceUsageWithCacheSavings(
+    options.rates,
+    record,
+    options.priceOverrides,
+    options.priceFactors?.[record.provider],
+  );
 
   const totals = bucket.totals;
   totals.uncachedInputTokens += record.totals.uncachedInputTokens;
@@ -536,7 +547,7 @@ export class UsageAggregator {
   }
 
   #accumulate(bucket: MutableBucket, record: UsageRecord): void {
-    accumulateRecord(bucket, record, this.#options.rates, this.#options.priceOverrides);
+    accumulateRecord(bucket, record, this.#options);
   }
 
   // Aliases use the target's rate. Only an unpriced target goes through the provider's own rate naming.

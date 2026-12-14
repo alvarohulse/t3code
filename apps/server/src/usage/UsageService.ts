@@ -921,6 +921,7 @@ export const make = Effect.gen(function* () {
   const persistedSummarySettings = (settings: ServerSettingsValue) => ({
     usageHistoryRetentionDays: settings.usageHistoryRetentionDays,
     usagePriceOverrides: settings.usagePriceOverrides,
+    usagePriceFactors: settings.usagePriceFactors,
     usageModelAliases: settings.usageModelAliases,
     providerInstances: Object.entries(settings.providerInstances)
       .map(([id, instance]) => {
@@ -1778,6 +1779,7 @@ export const make = Effect.gen(function* () {
     );
 
     const priceOverrides = createOverrideRateTable(settings.usagePriceOverrides);
+    const priceFactors = settings.usagePriceFactors ?? {};
     const modelAliases = resolveModelAliases(settings.usageModelAliases);
     const sources: UsageSource[] = [];
     const isDaily = input.resolution !== "hour";
@@ -1945,6 +1947,7 @@ export const make = Effect.gen(function* () {
       ...hourlyWindow,
       rates: scanRates,
       priceOverrides,
+      priceFactors,
       modelAliases,
       rateModel: rateModelResolver,
       ...(input.modelFilter === undefined ? {} : { modelFilter: input.modelFilter }),
@@ -2046,6 +2049,7 @@ export const make = Effect.gen(function* () {
           input.timeZone,
           scanRatesVersion,
           settings.usagePriceOverrides,
+          priceFactors,
           settings.usageModelAliases,
           input.modelFilter ?? null,
         ])
@@ -2061,6 +2065,7 @@ export const make = Effect.gen(function* () {
           timeZone: input.timeZone,
           rates: scanRates,
           priceOverrides,
+          priceFactors,
           modelAliases,
           rateModel: rateModelResolver,
           ...(input.modelFilter === undefined ? {} : { modelFilter: input.modelFilter }),

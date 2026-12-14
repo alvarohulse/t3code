@@ -1,6 +1,10 @@
 import { describe, expect, it } from "@effect/vitest";
 
-import { resolveModelAliases, UsageAggregator } from "./usageAggregation.ts";
+import {
+  preAggregateFileRecords,
+  resolveModelAliases,
+  UsageAggregator,
+} from "./usageAggregation.ts";
 import type { RateTable } from "./usagePricing.ts";
 import type { UsageRecord } from "@t3tools/provider-core/server/usage";
 
@@ -71,6 +75,27 @@ function aggregate(
 }
 
 describe("UsageAggregator", () => {
+  it("discounts tiered list costs consistently in live and cached usage, not reported costs", () => {
+    const options = {
+      rates,
+      priceFactors: { claude: 0.8 },
+      timeZone: "UTC",
+      sinceDay: "2026-08-01",
+      untilDay: "2026-08-31",
+    };
+    const records = [record({ speed: "fast" }), record({ reportedCostUsd: 1 })];
+    const aggregator = new UsageAggregator(options);
+    for (const item of records) aggregator.add(item);
+    const expected = {
+      costUsd: expect.closeTo(1.0074, 8),
+      fastCostUsd: expect.closeTo(0.0074, 8),
+      speedPremiumUsd: expect.closeTo(0.0037, 8),
+      cacheSavingsUsd: expect.closeTo(0.0234, 8),
+    };
+    expect(aggregator.finish().buckets[0]).toMatchObject(expected);
+    expect(preAggregateFileRecords(records, options).buckets[0]).toMatchObject(expected);
+  });
+
   it("splits a bucket's cost by category and speed", () => {
     const [bucket] = aggregate([record(), record({ speed: "fast" })]).buckets;
 

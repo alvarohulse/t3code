@@ -380,6 +380,7 @@ export function priceUsageWithCacheSavings(
   table: RateTable,
   record: PricedRecord,
   overrides?: RateTable,
+  priceFactor = 1,
 ): PricedUsageWithSavings {
   const { model, totals, reportedCostUsd } = record;
   const override = overrides?.get(model.trim());
@@ -415,9 +416,11 @@ export function priceUsageWithCacheSavings(
       ? 0
       : listCostUsd -
         sumCategories(costByCategory(record, ratesAt(rate, "standard", totals, record.modelCalls)));
-  const scale = reported === null ? 1 : reported / listCostUsd;
+  // Negotiated discounts apply to list estimates only; reported and custom prices are final.
+  const factor = reported === null && override === undefined ? priceFactor : 1;
+  const scale = reported === null ? factor : reported / listCostUsd;
   return {
-    costUsd: reported ?? listCostUsd,
+    costUsd: reported ?? listCostUsd * factor,
     costSource: reported === null ? "modelPriced" : "providerReported",
     categoryCostUsd: {
       input: listCost.input * scale,
@@ -426,7 +429,7 @@ export function priceUsageWithCacheSavings(
       output: listCost.output * scale,
     },
     speedPremiumUsd: premiumUsd * scale,
-    cacheSavingsUsd: savings,
+    cacheSavingsUsd: savings * factor,
   };
 }
 
