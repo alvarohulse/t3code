@@ -19,6 +19,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import { vi } from "vite-plus/test";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
@@ -67,7 +68,7 @@ const layerTest = TestProviderHost.layer({ runBackgroundWork: false }).pipe(
 
 it.layer(layerTest)("CursorDriver", (it) => {
   it.effect(
-    "persists browser credentials, uses them for chat, and closes the SDK session on logout",
+    "persists browser credentials, uses them for chat and limits, and closes the SDK session on logout",
     () =>
       Effect.gen(function* () {
         const login = vi.spyOn(Cursor.auth, "login").mockImplementation(async (options) => {
@@ -82,23 +83,35 @@ it.layer(layerTest)("CursorDriver", (it) => {
           });
           return { apiKey: "instance-browser-key", apiKeyExpiresAtMs: 4_000_000_000_000 };
         });
+        yield* TestClock.setTime(Date.parse("2026-09-16T00:00:00Z"));
         const requests: Array<{ url: string; authorization: string | undefined }> = [];
+        const replies: Record<string, unknown> = {
+          me: {
+            apiKeyName: "T3 Code",
+            createdAt: "2026-01-01T00:00:00.000Z",
+            userEmail: "cursor@example.com",
+          },
+          exchange_user_api_key: { accessToken: "browser-token" },
+          GetCurrentPeriodUsage: { planUsage: { totalPercentUsed: 0 } },
+          GetMe: { userId: 7 },
+          GetTeams: {
+            teams: [
+              {
+                id: 42,
+                hasBilling: true,
+                billingCycleStart: "1788220800000",
+                billingCycleEnd: "1790812800000",
+              },
+            ],
+          },
+          GetDailySpendByCategory: { dailySpend: [{ spendCents: 75 }], effectiveLimitCents: 100 },
+        };
         const client = HttpClient.make((request) => {
           requests.push({ url: request.url, authorization: request.headers.authorization });
-          return Effect.succeed(
-            HttpClientResponse.fromWeb(
-              request,
-              Response.json(
-                request.url.endsWith("/v1/me")
-                  ? {
-                      apiKeyName: "T3 Code",
-                      createdAt: "2026-01-01T00:00:00.000Z",
-                      userEmail: "cursor@example.com",
-                    }
-                  : { items: [{ id: "auto", displayName: "Auto" }] },
-              ),
-            ),
-          );
+          const reply = replies[request.url.split("/").at(-1)!] ?? {
+            items: [{ id: "auto", displayName: "Auto" }],
+          };
+          return Effect.succeed(HttpClientResponse.fromWeb(request, Response.json(reply)));
         });
         yield* Effect.addFinalizer(() =>
           Effect.sync(() => {
@@ -109,7 +122,11 @@ it.layer(layerTest)("CursorDriver", (it) => {
           instanceId: ProviderInstanceId.make("cursor-browser-persisted"),
           displayName: "Personal Cursor",
           enabled: true,
-          environment: [{ name: "CURSOR_API_KEY", value: "", sensitive: true }],
+          environment: [
+            { name: "CURSOR_API_KEY", value: "", sensitive: true },
+            { name: "CURSOR_AUTH_TOKEN", value: "", sensitive: true },
+            { name: "CURSOR_API_ENDPOINT", value: "", sensitive: false },
+          ],
           config: CursorDriver.defaultConfig(),
         };
         const openedKeys: Array<string | undefined> = [];
@@ -172,7 +189,26 @@ it.layer(layerTest)("CursorDriver", (it) => {
         const recreated = yield* CursorDriver.create(input).pipe(
           Effect.provideService(HttpClient.HttpClient, client),
         );
-        expect((yield* recreated.snapshot.refresh).auth.status).toBe("authenticated");
+        requests.length = 0;
+        expect(yield* recreated.snapshot.refresh).toMatchObject({
+          auth: { status: "authenticated", type: "browser" },
+          usageLimits: { windows: [{ id: "totalPercentUsed", usedPercent: 0 }] },
+        });
+        expect(requests.filter(({ url }) => url.startsWith("https://api2.cursor.sh/"))).toEqual([
+          {
+            url: "https://api2.cursor.sh/auth/exchange_user_api_key",
+            authorization: "Bearer instance-browser-key",
+          },
+          {
+            url: "https://api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage",
+            authorization: "Bearer browser-token",
+          },
+        ]);
+        replies.GetCurrentPeriodUsage = {};
+        yield* recreated.snapshot.refreshUsage!();
+        expect((yield* recreated.snapshot.getSnapshot).usageLimits?.windows).toMatchObject([
+          { id: "monthlySpend", usedPercent: 75 },
+        ]);
         yield* instance.auth!.logout(Effect.void);
         expect(closed).toBe(1);
         expect((yield* instance.snapshot.getSnapshot).auth.status).toBe("unauthenticated");

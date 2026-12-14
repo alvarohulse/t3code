@@ -16,6 +16,7 @@ import * as Schema from "effect/Schema";
 
 import type { CursorCredentialSource } from "./accountCache.ts";
 import { DEFAULT_CURSOR_API_ENDPOINT, exchangeCursorApiKey } from "./apiKey.ts";
+import { readCursorMembership } from "./dashboard.ts";
 
 function object(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -50,11 +51,6 @@ class CursorAccountUsageInvalidError extends Schema.TaggedError<CursorAccountUsa
 const invalid = (reason: string) => Effect.fail(new CursorAccountUsageInvalidError({ reason }));
 
 const decodeJson = Schema.decodeEffect(Schema.fromJsonString(Schema.Unknown));
-
-const decodeTeams = Schema.decodeUnknownEffect(
-  Schema.Struct({ teams: Schema.optionalKey(Schema.Array(Schema.Struct({ id: Schema.Number }))) }),
-);
-const decodeUser = Schema.decodeUnknownEffect(Schema.Struct({ userId: Schema.Number }));
 
 const pageRequestBody = (
   page: number,
@@ -120,40 +116,8 @@ export const makeCursorAccountUsageReader = Effect.gen(function* () {
     const subject = authentication.sub;
     if (typeof subject !== "string" || !subject) return yield* invalid("Invalid authentication");
     const accountKey = yield* accountHash(subject);
-    const membershipRequest = Effect.fn("CursorAccountUsage.membershipRequest")(function* (
-      method: string,
-    ) {
-      const response = yield* httpClient
-        .execute(
-          HttpClientRequest.post(
-            `${DEFAULT_CURSOR_API_ENDPOINT}/aiserver.v1.DashboardService/${method}`,
-          ).pipe(
-            HttpClientRequest.bearerToken(accessToken),
-            HttpClientRequest.setHeader("connect-protocol-version", "1"),
-            HttpClientRequest.bodyText("{}", "application/json"),
-          ),
-        )
-        .pipe(Effect.provideService(FetchHttpClient.RequestInit, NO_REDIRECT));
-      if (response.status < 200 || response.status >= 300)
-        return yield* invalid("Account membership request failed");
-      const body = yield* response.json;
-      const fields = object(body);
-      if ("error" in fields || "message" in fields || "code" in fields)
-        return yield* invalid("Account membership error response");
-      return body;
-    }, Effect.timeout("10 seconds"));
-    const [teams, me] = yield* Effect.all(
-      [
-        membershipRequest("GetTeams").pipe(Effect.flatMap(decodeTeams)),
-        membershipRequest("GetMe").pipe(Effect.flatMap(decodeUser)),
-      ],
-      { concurrency: 2 },
-    );
-    const teamIds = [...new Set((teams.teams ?? []).map((team) => team.id))];
-    if (teamIds.some((id) => !Number.isSafeInteger(id) || id <= 0))
-      return yield* invalid("Invalid account teams");
-    const userId = me.userId;
-    if (!Number.isSafeInteger(userId) || userId <= 0) return yield* invalid("Invalid account user");
+    const { teams, userId } = yield* readCursorMembership(accessToken);
+    const teamIds = [...new Set(teams.map((team) => team.id))];
 
     const nowMs = yield* Clock.currentTimeMillis;
     const ttlMs =

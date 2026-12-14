@@ -5,27 +5,40 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import * as HttpClient from "effect/http/HttpClient";
-import * as HttpClientRequest from "effect/http/HttpClientRequest";
-import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import {
   clampPercent,
   makeUnavailableUsageLimits,
   makeUsageLimits,
 } from "@t3tools/provider-core/server/usageLimits";
 import { DEFAULT_CURSOR_API_ENDPOINT, exchangeCursorApiKey } from "./apiKey.ts";
+import { dashboardSuccess, readCursorDashboard, readCursorMembership } from "./dashboard.ts";
 
 const CursorUsageResponse = Schema.Struct({
+  ...dashboardSuccess,
   billingCycleStart: Schema.optional(Schema.Union([Schema.String, Schema.Number])),
   billingCycleEnd: Schema.optional(Schema.Union([Schema.String, Schema.Number])),
   planUsage: Schema.optional(
-    Schema.Struct({
-      totalPercentUsed: Schema.optional(Schema.Number),
-      autoPercentUsed: Schema.optional(Schema.Number),
-      apiPercentUsed: Schema.optional(Schema.Number),
-    }),
+    Schema.NullOr(
+      Schema.Struct({
+        totalPercentUsed: Schema.optional(Schema.NullOr(Schema.Number)),
+        autoPercentUsed: Schema.optional(Schema.NullOr(Schema.Number)),
+        apiPercentUsed: Schema.optional(Schema.NullOr(Schema.Number)),
+      }),
+    ),
   ),
 });
+
+const decodeUsage = Schema.decodeUnknownEffect(CursorUsageResponse);
+const isMillis = Schema.is(Schema.String.check(Schema.isPattern(/^[1-9]\d*$/)));
+const decodeSpend = Schema.decodeUnknownEffect(
+  Schema.Struct({
+    ...dashboardSuccess,
+    dailySpend: Schema.NonEmptyArray(
+      Schema.Struct({ spendCents: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)) }),
+    ),
+    effectiveLimitCents: Schema.Finite.check(Schema.isGreaterThan(0)),
+  }),
+);
 
 /** Cursor's dashboard percentages include bonus usage; spend / limit does not. */
 export function cursorUsageResponseToLimits(
@@ -46,7 +59,7 @@ export function cursorUsageResponseToLimits(
   if (response.planUsage) {
     for (const { id, label } of CURSOR_USAGE_WINDOWS) {
       const usedPercent = response.planUsage[id];
-      if (usedPercent === undefined || !Number.isFinite(usedPercent)) continue;
+      if (usedPercent == null || !Number.isFinite(usedPercent) || usedPercent < 0) continue;
       windows.push({
         id,
         kind: "monthly",
@@ -66,7 +79,8 @@ export const readCursorUsageLimits = Effect.fn("readCursorUsageLimits")(function
   settings: Pick<CursorSettings, "apiEndpoint">,
   environment: NodeJS.ProcessEnv = process.env,
 ) {
-  const checkedAt = DateTime.formatIso(yield* DateTime.now);
+  const now = yield* DateTime.now;
+  const checkedAt = DateTime.formatIso(now);
   return yield* Effect.gen(function* () {
     const endpoint = (
       settings.apiEndpoint?.trim() ||
@@ -86,21 +100,52 @@ export const readCursorUsageLimits = Effect.fn("readCursorUsageLimits")(function
       token = yield* exchangeCursorApiKey(apiKey);
     }
     if (!token) return makeUnavailableUsageLimits({ checkedAt, reason: "unsupported" });
-    const client = yield* HttpClient.HttpClient;
-    const response = yield* client.execute(
-      HttpClientRequest.post(`${endpoint}/aiserver.v1.DashboardService/GetCurrentPeriodUsage`).pipe(
-        HttpClientRequest.bearerToken(token),
-        HttpClientRequest.setHeaders({
-          "connect-protocol-version": "1",
-          "x-cursor-client-type": "cli",
-        }),
-        HttpClientRequest.bodyJsonUnsafe({}),
-      ),
-    );
-    const body = yield* HttpClientResponse.schemaBodyJson(CursorUsageResponse)(
-      yield* HttpClientResponse.filterStatusOk(response),
-    );
-    return cursorUsageResponseToLimits(body, checkedAt);
+    const body = yield* readCursorDashboard(token, {
+      method: "GetCurrentPeriodUsage",
+      endpoint,
+    }).pipe(Effect.flatMap(decodeUsage));
+    const plan = cursorUsageResponseToLimits(body, checkedAt);
+    if (plan.windows.length > 0 || endpoint !== DEFAULT_CURSOR_API_ENDPOINT) return plan;
+
+    // Some team accounts expose a personal spend cap instead of plan percentages.
+    const { teams, userId } = yield* readCursorMembership(token);
+    const billed = teams.filter((team) => team.hasBilling === true);
+    const team = billed[0];
+    if (!team || billed.length !== 1) return plan;
+    const { billingCycleStart: periodStartMs, billingCycleEnd: periodEndMs } = team;
+    if (!isMillis(periodStartMs) || !isMillis(periodEndMs)) return plan;
+    const start = Number(periodStartMs);
+    const end = Number(periodEndMs);
+    const reset = DateTime.make(end);
+    const current = DateTime.toEpochMillis(now);
+    const windowDurationMins = Math.round((end - start) / 60_000);
+    if (start > current || end <= current || Option.isNone(reset) || windowDurationMins <= 0) {
+      return plan;
+    }
+    const { dailySpend, effectiveLimitCents } = yield* readCursorDashboard(token, {
+      method: "GetDailySpendByCategory",
+      teamId: team.id,
+      userId,
+      periodStartMs,
+      periodEndMs,
+      groupBy: "SPEND_GROUP_BY_CATEGORY_MODEL",
+    }).pipe(Effect.flatMap(decodeSpend));
+    const spent = dailySpend.reduce((sum, row) => sum + row.spendCents, 0);
+    const usedPercent = (spent / effectiveLimitCents) * 100;
+    if (!Number.isFinite(usedPercent)) return plan;
+    return makeUsageLimits({
+      checkedAt,
+      windows: [
+        {
+          id: "monthlySpend",
+          kind: "monthly",
+          label: "Monthly spend",
+          usedPercent: clampPercent(usedPercent),
+          resetsAt: DateTime.formatIso(reset.value),
+          windowDurationMins,
+        },
+      ],
+    });
   }).pipe(
     Effect.timeout("10 seconds"),
     Effect.orElseSucceed(() =>
