@@ -1443,6 +1443,8 @@ const UsageHistoryRetentionDays = Schema.Union([
   Schema.Literal("unlimited"),
 ]);
 
+const UsagePriceFactor = Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 1 }));
+
 const CloudSpeechCredential = SettingsSecretValue.pipe(
   Schema.withDecodingDefault(Effect.succeed("")),
 );
@@ -1722,10 +1724,10 @@ export const ServerSettings = Schema.Struct({
   ),
 
   usagePriceFactors: ForwardCompatibleOptional(
-    Schema.Record(
-      TrimmedNonEmptyString,
-      Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 1 })),
-    ),
+    Schema.Record(TrimmedNonEmptyString, UsagePriceFactor),
+  ),
+  claudeOrganizationPriceFactors: ForwardCompatibleOptional(
+    Schema.Record(TrimmedNonEmptyString, UsagePriceFactor),
   ),
 
   usageModelAliases: Schema.Record(TrimmedNonEmptyString, TrimmedNonEmptyString).pipe(

@@ -25,6 +25,7 @@ const Config = Schema.Struct({
   oauthAccount: Schema.optional(
     Schema.Struct({
       organizationUuid: Schema.optional(Schema.String),
+      organizationName: Schema.optional(Schema.Unknown),
       accountUuid: Schema.optional(Schema.Unknown),
     }),
   ),

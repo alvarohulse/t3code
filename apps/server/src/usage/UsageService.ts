@@ -39,6 +39,9 @@ import { formatMalformedUsageWarning } from "@t3tools/shared/usageFormat";
 import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { BUILT_IN_USAGE_DRIVERS, type BuiltInUsageReadersEnv } from "../provider/builtInDrivers.ts";
+import { ClaudeDriver } from "../provider/Drivers/ClaudeDriver.ts";
+import { resolveClaudeHomePath } from "../provider/Drivers/ClaudeHome.ts";
+import { claudeAccountConfigPath, readClaudeOauthAccount } from "../provider/claudeResetCredits.ts";
 import type { ProviderDriver } from "@t3tools/provider-core/server/driver";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
@@ -718,6 +721,32 @@ export const make = Effect.gen(function* () {
     );
   });
 
+  const resolvePriceFactors = Effect.fn("UsageService.resolvePriceFactors")(function* (
+    settings: ServerSettingsValue,
+  ) {
+    const organizations = settings.claudeOrganizationPriceFactors;
+    if (!organizations) return settings.usagePriceFactors ?? {};
+
+    const factors: Record<string, number> = {};
+    for (const { config, environment } of yield* usageInstances(ClaudeDriver, settings)) {
+      if (!config) continue;
+      const home = yield* resolveClaudeHomePath(config, environment);
+      const accountPath = yield* claudeAccountConfigPath(
+        config.homePath.trim() || environment.CLAUDE_CONFIG_DIR?.trim() ? home : undefined,
+      );
+      const account = yield* readClaudeOauthAccount(accountPath);
+      const name = account?.organizationName;
+      const uuid = account?.organizationUuid?.trim().toLowerCase();
+      if (!uuid || typeof name !== "string" || !Object.hasOwn(organizations, name)) continue;
+      // A current login only maps a name to an ID. Each historical call must carry that owner.
+      factors[hashCacheDiscriminator(uuid)] = organizations[name]!;
+    }
+    return { ...settings.usagePriceFactors, claude: factors };
+  });
+  type ScanSettings = ServerSettingsValue & {
+    readonly priceFactors: Effect.Success<ReturnType<typeof resolvePriceFactors>>;
+  };
+
   // Enabled instances nobody has answered for yet. Finding a transcript folder only resolves paths.
   const accessRequests = Effect.fn("UsageService.accessRequests")(function* (
     settings: ServerSettingsValue,
@@ -918,10 +947,10 @@ export const make = Effect.gen(function* () {
     "MUSE_HOME",
   ]);
 
-  const persistedSummarySettings = (settings: ServerSettingsValue) => ({
+  const persistedSummarySettings = (settings: ScanSettings) => ({
     usageHistoryRetentionDays: settings.usageHistoryRetentionDays,
     usagePriceOverrides: settings.usagePriceOverrides,
-    usagePriceFactors: settings.usagePriceFactors,
+    usagePriceFactors: hashCacheDiscriminator(JSON.stringify(settings.priceFactors)),
     usageModelAliases: settings.usageModelAliases,
     providerInstances: Object.entries(settings.providerInstances)
       .map(([id, instance]) => {
@@ -982,7 +1011,7 @@ export const make = Effect.gen(function* () {
       .sort(([a], [b]) => a.localeCompare(b)),
   });
 
-  const persistedSummaryKey = (input: UsageSummaryInput, settings: ServerSettingsValue) =>
+  const persistedSummaryKey = (input: UsageSummaryInput, settings: ScanSettings) =>
     JSON.stringify([
       input.timeZone,
       input.sinceDay,
@@ -1603,7 +1632,7 @@ export const make = Effect.gen(function* () {
 
   const scanSummary = Effect.fn("UsageService.scanSummary")(function* (
     input: UsageSummaryInput,
-    settings: ServerSettingsValue,
+    settings: ScanSettings,
     provisional: boolean,
   ) {
     if (input.sinceDay > input.untilDay) {
@@ -1779,7 +1808,7 @@ export const make = Effect.gen(function* () {
     );
 
     const priceOverrides = createOverrideRateTable(settings.usagePriceOverrides);
-    const priceFactors = settings.usagePriceFactors ?? {};
+    const { priceFactors } = settings;
     const modelAliases = resolveModelAliases(settings.usageModelAliases);
     const sources: UsageSource[] = [];
     const isDaily = input.resolution !== "hour";
@@ -2320,7 +2349,7 @@ export const make = Effect.gen(function* () {
 
   const readWindow = Effect.fn("UsageService.readWindow")(function* (
     input: UsageSummaryInput,
-    settings: ServerSettingsValue,
+    settings: ScanSettings,
     provisional: boolean,
   ) {
     const { summary, fromMemory } = yield* scanSummary(input, settings, provisional);
@@ -2357,7 +2386,11 @@ export const make = Effect.gen(function* () {
     const { modelFilter: requestedFilter, ifRevision, ...unfiltered } = requested;
     const modelFilter = canonicalModelFilter(requestedFilter);
     const input = modelFilter === undefined ? unfiltered : { ...unfiltered, modelFilter };
-    const settings = yield* readSettings;
+    const current = yield* readSettings;
+    const priceFactors = yield* resolvePriceFactors(current).pipe(
+      Effect.provideContext(readerContext),
+    );
+    const settings = { ...current, priceFactors };
     const provisional = input.provisional === true && input.awaitRefresh !== true;
     const key = scanKey(input, settings, provisional);
     const deferred = yield* Effect.uninterruptible(

@@ -1867,6 +1867,76 @@ describe("UsageService", () => {
       }),
   );
 
+  it.effect("discounts only Claude calls owned by the signed-in organization across scans", () =>
+    Effect.gen(function* () {
+      const { transcript, settings, home } = yield* setup;
+      const login = NodePath.join(home, "claude", ".claude.json");
+      const owner = (organizationUuid: string) =>
+        `${JSON.stringify({ type: "session-owner", sessionId: "session-1", organizationUuid })}\n`;
+      yield* Effect.promise(async () => {
+        await NodeFSP.writeFile(
+          login,
+          JSON.stringify({
+            oauthAccount: { organizationName: "Example", organizationUuid: "ORG-A" },
+          }),
+        );
+        await NodeFSP.writeFile(
+          transcript,
+          claudeLine(1, 10) +
+            owner("org-b") +
+            claudeLine(2, 10) +
+            owner("org-a") +
+            claudeLine(3, 10) +
+            claudeLine(4, 10, "claude-fable-5", "unrelated"),
+        );
+      });
+      yield* Effect.gen(function* () {
+        const service = yield* UsageService.make;
+        const cost = (summary: UsageSummary) =>
+          summary.buckets.reduce((sum, bucket) => sum + bucket.costUsd, 0);
+        assert.strictEqual(cost(yield* service.readSummary(WINDOW)), 38);
+        yield* service.awaitPersisted;
+        yield* Effect.promise(() => NodeFSP.appendFile(transcript, claudeLine(5, 10)));
+        const restarted = yield* UsageService.make;
+        assert.strictEqual(cost(yield* restarted.readSummary(WINDOW)), 46);
+        assert.strictEqual(
+          cost(
+            yield* restarted.readSummary({
+              ...WINDOW,
+              resolution: "hour",
+              sinceTime: "2026-08-01T09:00:00Z",
+              untilTime: "2026-08-01T11:00:00Z",
+            }),
+          ),
+          46,
+        );
+        yield* Effect.promise(() =>
+          NodeFSP.writeFile(
+            login,
+            JSON.stringify({
+              oauthAccount: { organizationName: "Personal", organizationUuid: "org-b" },
+            }),
+          ),
+        );
+        assert.strictEqual(
+          cost(yield* restarted.readSummary({ ...WINDOW, maxStaleMs: 60_000 })),
+          50,
+        );
+      }).pipe(
+        Effect.provide(
+          layerService({
+            prefix: "usage-service-org-discount",
+            home,
+            settings: { ...settings, claudeOrganizationPriceFactors: { Example: 0.8 } },
+            ratesDocument: {
+              "claude-fable-5": { input_cost_per_token: 0, output_cost_per_token: 1 },
+            },
+          }),
+        ),
+      );
+    }),
+  );
+
   it.effect("filters original model IDs before aliases, pricing, buckets and session counts", () =>
     Effect.gen(function* () {
       const { transcript, settings, home } = yield* setup;
@@ -2301,7 +2371,7 @@ describe("UsageService", () => {
             60 + 20 * (version === 4 ? 1 : 2),
           );
           yield* upgraded.awaitPersisted;
-          assert.strictEqual(SCAN_CACHE_FILE_NAME, "usage-scan-cache-v19.json");
+          assert.strictEqual(SCAN_CACHE_FILE_NAME, "usage-scan-cache-v20.json");
           assert.deepStrictEqual(
             (yield* Effect.promise(() => NodeFSP.readdir(stateDir)))
               .filter((name) => name.startsWith("usage-scan-cache"))

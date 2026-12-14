@@ -73,7 +73,7 @@ export interface AggregateOptions {
   readonly untilDay: string;
   readonly rates: RateTable;
   readonly priceOverrides?: RateTable;
-  readonly priceFactors?: Readonly<Record<string, number>>;
+  readonly priceFactors?: Readonly<Record<string, number | Readonly<Record<string, number>>>>;
   readonly modelAliases?: ReadonlyMap<string, string>;
   readonly rateModel?: (provider: UsageRecord["provider"], model: string) => string | undefined;
   readonly modelFilter?: UsageModelFilter;
@@ -288,11 +288,12 @@ function accumulateRecord(
   record: UsageRecord,
   options: PreAggregateOptions,
 ): void {
+  const factor = options.priceFactors?.[record.provider];
   const priced = priceUsageWithCacheSavings(
     options.rates,
     record,
     options.priceOverrides,
-    options.priceFactors?.[record.provider],
+    typeof factor === "number" ? factor : factor?.[record.organizationHash ?? ""],
   );
 
   const totals = bucket.totals;

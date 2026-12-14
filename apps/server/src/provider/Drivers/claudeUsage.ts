@@ -12,23 +12,30 @@ import {
   type UsageRecord,
 } from "@t3tools/provider-core/server/usage";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { hashCacheDiscriminator } from "../../usage/usageTranscriptReader.ts";
 
 // Claude Code uses this model for local placeholders that never reached the API.
 export const CLAUDE_SYNTHETIC_MODEL = "<synthetic>";
+
+const ClaudeScanState = Schema.Struct({
+  sessionId: Schema.mutableKey(Schema.String),
+  organizationHash: Schema.mutableKey(Schema.NullOr(Schema.String)),
+});
+type ClaudeScanState = typeof ClaudeScanState.Type;
 
 /**
  * Claude Code repeats a message's `dedupeKey` for each assistant content block.
  * Subagent blocks can progress from stream-start to final usage, so callers
  * must count each key once using the maximum of each token channel.
  */
-export function parseClaudeLine(line: string): readonly UsageRecord[] {
+export function parseClaudeLine(line: string, state?: ClaudeScanState): readonly UsageRecord[] {
   let parsed: unknown;
   try {
     parsed = JSON.parse(line);
   } catch {
     return [];
   }
-  return parseClaudeRecord(parsed);
+  return parseClaudeRecord(parsed, state);
 }
 
 function cacheCreation1h(usage: Record<string, unknown>): { cacheCreation1hTokens?: number } {
@@ -56,10 +63,20 @@ function tokenTotals(usage: Record<string, unknown>) {
   };
 }
 
-function parseClaudeRecord(parsed: unknown): readonly UsageRecord[] {
+function parseClaudeRecord(parsed: unknown, state?: ClaudeScanState): readonly UsageRecord[] {
   if (typeof parsed !== "object" || parsed === null) return [];
 
   const record = parsed as Record<string, unknown>;
+  const sessionId = typeof record["sessionId"] === "string" ? record["sessionId"] : "";
+  if (record["type"] === "session-owner" && state) {
+    const uuid = record["organizationUuid"];
+    state.sessionId = sessionId;
+    state.organizationHash =
+      typeof uuid === "string" && uuid.trim()
+        ? hashCacheDiscriminator(uuid.trim().toLowerCase())
+        : null;
+    return [];
+  }
   if (record["type"] !== "assistant") return [];
 
   const message = record["message"];
@@ -82,12 +99,17 @@ function parseClaudeRecord(parsed: unknown): readonly UsageRecord[] {
     messageId === null && requestId === null ? null : `${messageId ?? ""}:${requestId ?? ""}`;
 
   const cost = record["costUSD"];
+  const owner =
+    sessionId && state?.sessionId === sessionId && state.organizationHash
+      ? { organizationHash: state.organizationHash }
+      : {};
 
   const executor: UsageRecord = {
     provider: "claude",
     timestampMs,
     model,
-    sessionId: typeof record["sessionId"] === "string" ? record["sessionId"] : "",
+    sessionId,
+    ...owner,
     totals: tokenTotals(usageRecord),
     ...cacheCreation1h(usageRecord),
     reportedCostUsd: typeof cost === "number" && Number.isFinite(cost) ? cost : null,
@@ -114,6 +136,7 @@ function parseClaudeRecord(parsed: unknown): readonly UsageRecord[] {
       timestampMs,
       model: advisorModel,
       sessionId: executor.sessionId,
+      ...owner,
       totals: tokenTotals(advisor),
       ...cacheCreation1h(advisor),
       reportedCostUsd: null,
@@ -124,18 +147,23 @@ function parseClaudeRecord(parsed: unknown): readonly UsageRecord[] {
   return records;
 }
 
-export const claudeUsageFormat: TranscriptUsageFormat<void> = {
+export const claudeUsageFormat: TranscriptUsageFormat<ClaudeScanState> = {
   selectFields: {
     type: true,
     timestamp: true,
     requestId: true,
     sessionId: true,
+    organizationUuid: true,
     costUSD: true,
     message: { id: true, model: true, usage: true },
   },
-  usageMarkers: ['"usage"'],
-  parseLine: (line) => parseClaudeLine(line),
-  parseProjected: (projected) => parseClaudeRecord(projected),
+  usageMarkers: ['"usage"', '"session-owner"'],
+  parseLine: parseClaudeLine,
+  parseProjected: parseClaudeRecord,
+  state: {
+    initial: () => ({ sessionId: "", organizationHash: null }),
+    schema: ClaudeScanState,
+  },
 };
 
 export const claudeUsageReader: ProviderUsageReader<ClaudeSettings, Path.Path> = {

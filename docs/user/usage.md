@@ -19,6 +19,7 @@ Usage aggregates history across Codex, Claude Code, Grok Build, OpenCode, Antigr
 
 - In **Usage → Cost** or **Tokens**, use the environment and provider filters to choose which history to include. Open the environment menu and select **Model prices** to set prices per million tokens or map a model alias to another model. You can also click **Set price** on an unpriced model.
 - **Provider discounts**: Set `"usagePriceFactors": { "claude": 0.8, "codex": 0.9 }` in `<t3-home>/userdata/settings.json` to pay 80% and 90% of the respective estimated list costs. Factors from 0 to 1 apply to all history for that provider on this environment, including speed, context and cache rates. Explicit model prices and provider-reported costs take precedence. Remove a factor to return to list estimates.
+- **Claude organization discounts**: Set `"claudeOrganizationPriceFactors": { "Example Enterprise": 0.8 }` instead of a blanket Claude factor. T3 Code matches the exact organization name in a permitted Claude login and discounts only calls whose session owner has that organization's ID. Missing ownership, older transcripts and organizations no longer signed in are estimated at list price. This setting takes precedence over `usagePriceFactors.claude`.
 - **Filter models**: Add `usageModelFilter` to `<t3-home>/userdata/settings.json` (applied before **Map to**):
 
 ```json

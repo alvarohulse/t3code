@@ -10,7 +10,7 @@ import { CLAUDE_SYNTHETIC_MODEL } from "../provider/Drivers/claudeUsage.ts";
 import { mergeUsageCopies } from "./usageAggregation.ts";
 import { GUARD_LENGTH, type TranscriptParsePosition } from "./usageTranscriptReader.ts";
 
-const USAGE_SCAN_CACHE_VERSION = 19 as const;
+const USAGE_SCAN_CACHE_VERSION = 20 as const;
 const SPEED_COMPATIBLE_SINCE_VERSION = 4;
 
 /**
@@ -18,8 +18,9 @@ const SPEED_COMPATIBLE_SINCE_VERSION = 4;
  * replace it, dropping saved usage for deleted transcripts. Separate files keep
  * the newer one; older files are removed once it is saved.
  */
-export const SCAN_CACHE_FILE_NAME = "usage-scan-cache-v19.json";
+export const SCAN_CACHE_FILE_NAME = "usage-scan-cache-v20.json";
 export const LEGACY_SCAN_CACHE_FILE_NAMES = [
+  "usage-scan-cache-v19.json",
   "usage-scan-cache-v18.json",
   "usage-scan-cache-v17.json",
   "usage-scan-cache-v16.json",
@@ -69,6 +70,7 @@ type SerializedRecord = readonly [
   unresolvedServiceTierTurnId?: string | null,
   cacheCreation1hTokens?: number,
   modelCalls?: number,
+  organizationIndex?: number,
 ];
 
 interface SerializedFile {
@@ -90,18 +92,28 @@ interface SerializedCache {
   readonly version: number;
   readonly models: readonly string[];
   readonly sessions: readonly string[];
+  readonly organizations?: readonly string[];
   readonly files: Readonly<Record<string, SerializedFile>>;
 }
 
 interface InternTables {
   readonly models: string[];
   readonly sessions: string[];
+  readonly organizations: string[];
+  readonly organizationIndex: Map<string, number>;
   readonly modelIndex: Map<string, number>;
   readonly sessionIndex: Map<string, number>;
 }
 
 function makeInternTables(): InternTables {
-  return { models: [], sessions: [], modelIndex: new Map(), sessionIndex: new Map() };
+  return {
+    models: [],
+    sessions: [],
+    organizations: [],
+    organizationIndex: new Map(),
+    modelIndex: new Map(),
+    sessionIndex: new Map(),
+  };
 }
 
 function intern(table: string[], index: Map<string, number>, value: string): number {
@@ -129,17 +141,24 @@ function serializeFile(entry: CachedFile, tables: InternTables): SerializedFile 
     record.rateModel === undefined
       ? null
       : intern(tables.models, tables.modelIndex, record.rateModel),
-    ...(record.modelCalls !== undefined && record.modelCalls > 1
+    ...(record.organizationHash !== undefined
       ? ([
           record.unresolvedServiceTierTurnId ?? null,
           record.cacheCreation1hTokens ?? 0,
-          record.modelCalls,
+          record.modelCalls ?? 1,
+          intern(tables.organizations, tables.organizationIndex, record.organizationHash),
         ] as const)
-      : record.cacheCreation1hTokens !== undefined
-        ? ([record.unresolvedServiceTierTurnId ?? null, record.cacheCreation1hTokens] as const)
-        : record.unresolvedServiceTierTurnId !== undefined
-          ? ([record.unresolvedServiceTierTurnId] as const)
-          : ([] as const)),
+      : record.modelCalls !== undefined && record.modelCalls > 1
+        ? ([
+            record.unresolvedServiceTierTurnId ?? null,
+            record.cacheCreation1hTokens ?? 0,
+            record.modelCalls,
+          ] as const)
+        : record.cacheCreation1hTokens !== undefined
+          ? ([record.unresolvedServiceTierTurnId ?? null, record.cacheCreation1hTokens] as const)
+          : record.unresolvedServiceTierTurnId !== undefined
+            ? ([record.unresolvedServiceTierTurnId] as const)
+            : ([] as const)),
   ];
   return {
     s: entry.size,
@@ -174,6 +193,7 @@ export function makeScanCacheWriter(): (
       version: USAGE_SCAN_CACHE_VERSION,
       models: tables.models,
       sessions: tables.sessions,
+      organizations: tables.organizations,
     });
     yield `},${tail.slice(1)}`;
   }
@@ -237,6 +257,7 @@ export function decodeScanCache(
       const unresolvedServiceTierTurnId = row[12];
       const cacheCreation1h = row.length > 13 && row[13] !== undefined ? row[13] : 0;
       const modelCalls = row.length > 14 && row[14] !== undefined ? row[14] : 1;
+      const organization = typeof row[15] === "number" ? root.organizations?.[row[15]] : undefined;
 
       const speed = typeof speedIndex === "number" ? SPEEDS[speedIndex] : undefined;
       const model = typeof modelIndex === "number" ? models[modelIndex] : undefined;
@@ -245,6 +266,7 @@ export function decodeScanCache(
         typeof timestampMs !== "number" ||
         !Number.isFinite(timestampMs) ||
         model === undefined ||
+        (row[15] !== undefined && typeof organization !== "string") ||
         (unresolvedServiceTierTurnId != null && typeof unresolvedServiceTierTurnId !== "string") ||
         typeof cacheCreation1h !== "number" ||
         !Number.isFinite(cacheCreation1h) ||
@@ -278,6 +300,7 @@ export function decodeScanCache(
         model: string;
         rateModel?: string;
         sessionId: string;
+        organizationHash?: string;
         totals: {
           uncachedInputTokens: number;
           cachedInputTokens: number;
@@ -316,6 +339,7 @@ export function decodeScanCache(
               : dedupeKey,
       };
       if (rateModel !== undefined) record.rateModel = rateModel;
+      if (organization !== undefined) record.organizationHash = organization;
       if (cacheCreation1h > 0) record.cacheCreation1hTokens = cacheCreation1h;
       if (calls > 1) record.modelCalls = calls;
       if (supportsUnresolvedTier && unresolvedServiceTierTurnId != null) {
@@ -366,9 +390,9 @@ export function decodeScanCache(
     }
     // Keep history for deleted rollouts, but re-parse incompatible reducer state:
     // v13 1h cache writes, v14 Codex ledgers, v15 rewound Codex counters,
-    // v17 time-keyed Grok turns, v18 Grok modelCalls, v19 Claude thinking tokens.
+    // v17 time-keyed Grok turns, v18 Grok modelCalls, v19 Claude thinking tokens, v20 session owners.
     const legacy =
-      (entry.p === "claude" && version < 19) ||
+      (entry.p === "claude" && version < 20) ||
       (entry.p === "grok" && version < 18) ||
       (format.state !== undefined &&
         (version < 6 ||

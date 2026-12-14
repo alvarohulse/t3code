@@ -104,7 +104,8 @@ describe("Claude advisor iterations", () => {
       },
     },
   };
-  const parse = (turn: unknown) => claudeUsageFormat.parseLine(JSON.stringify(turn), undefined);
+  const parse = (turn: unknown) =>
+    claudeUsageFormat.parseLine(JSON.stringify(turn), claudeUsageFormat.state!.initial());
 
   it("reports the advisor model's tokens as their own record beside the unchanged executor record", () => {
     const executor = {
@@ -141,7 +142,9 @@ describe("Claude advisor iterations", () => {
     ];
 
     expect(parse(advisorTurn)).toEqual(expected);
-    expect(claudeUsageFormat.parseProjected(advisorTurn, undefined)).toEqual(expected);
+    expect(
+      claudeUsageFormat.parseProjected(advisorTurn, claudeUsageFormat.state!.initial()),
+    ).toEqual(expected);
   });
 });
 
