@@ -522,6 +522,23 @@ const make = Effect.gen(function* () {
     });
   });
 
+  const readBodyFile = Effect.fn("PullRequestsToolkit.readBodyFile")(function* (
+    cwd: string,
+    bodyFile: string,
+  ) {
+    const resolved = path.resolve(cwd, bodyFile);
+    return yield* fileSystem.readFileString(resolved).pipe(
+      Effect.mapError(
+        (cause) =>
+          new PullRequestForgeError({
+            local: "body-file-unreadable",
+            detail: `Could not read bodyFile ${bodyFile}: ${cause.message}`,
+            cause,
+          }),
+      ),
+    );
+  });
+
   const dispatchFailure =
     (Failure: typeof PullRequestLinkFailedError | typeof PullRequestUnlinkFailedError) =>
     <E>(
@@ -1304,6 +1321,16 @@ const make = Effect.gen(function* () {
     ),
     pull_request_create: McpToolAccess.writesWithCapability((input) =>
       Effect.gen(function* () {
+        if (input.body !== undefined && input.bodyFile !== undefined) {
+          return yield* new PullRequestNothingToDoError({
+            detail: "Pass body or bodyFile, not both.",
+          });
+        }
+        if (input.body === undefined && input.bodyFile === undefined) {
+          return yield* new PullRequestNothingToDoError({
+            detail: "Pass body or bodyFile.",
+          });
+        }
         const thread = yield* requireThread(PullRequestForgeError, undefined).pipe(
           Effect.mapError(projectUnreadable),
         );
@@ -1314,6 +1341,8 @@ const make = Effect.gen(function* () {
           return yield* new PullRequestProjectNotFoundError({ repository: "" });
         }
         const cwd = yield* pullRequestCwd(thread, project);
+        const body =
+          input.bodyFile !== undefined ? yield* readBodyFile(cwd, input.bodyFile) : input.body!;
         const create = (
           pushHooks?: Parameters<
             GitManager.GitManager["Service"]["createPullRequest"]
@@ -1325,7 +1354,7 @@ const make = Effect.gen(function* () {
               headBranch: input.head,
               projectId: project.id,
               title: input.title,
-              body: input.body,
+              body,
               baseBranch: input.base,
               draft: input.draft,
               private: input.private,
@@ -1453,9 +1482,15 @@ const make = Effect.gen(function* () {
     ),
     pull_request_update: McpToolAccess.writesWithCapability((input) =>
       Effect.gen(function* () {
+        if (input.body !== undefined && input.bodyFile !== undefined) {
+          return yield* new PullRequestNothingToDoError({
+            detail: "Pass body or bodyFile, not both.",
+          });
+        }
         if (
           input.title === undefined &&
           input.body === undefined &&
+          input.bodyFile === undefined &&
           input.ready === undefined &&
           input.state === undefined &&
           input.addLabels === undefined &&
@@ -1463,16 +1498,21 @@ const make = Effect.gen(function* () {
           input.requestReviewers === undefined
         ) {
           return yield* new PullRequestNothingToDoError({
-            detail: "Pass title, body, ready, state, addLabels, removeLabels, or requestReviewers.",
+            detail:
+              "Pass title, body, bodyFile, ready, state, addLabels, removeLabels, or requestReviewers.",
           });
         }
-        const { target, ref } = yield* locate(input);
-        if (input.title !== undefined || input.body !== undefined) {
+        const { thread, project, target, ref } = yield* locate(input);
+        const body =
+          input.bodyFile !== undefined
+            ? yield* readBodyFile(yield* pullRequestCwd(thread, project), input.bodyFile)
+            : input.body;
+        if (input.title !== undefined || body !== undefined) {
           yield* pullRequests
             .update({
               ...ref,
               ...(input.title === undefined ? {} : { title: input.title }),
-              ...(input.body === undefined ? {} : { body: input.body }),
+              ...(body === undefined ? {} : { body }),
             })
             .pipe(Effect.mapError(forgeFailure));
         }

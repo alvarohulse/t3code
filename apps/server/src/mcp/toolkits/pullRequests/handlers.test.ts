@@ -1412,6 +1412,69 @@ it.layer(layerBaseSupport)("pull requests toolkit", (it) => {
       }),
     );
 
+    it.effect(
+      "reads the PR body from bodyFile (absolute and relative to cwd) and rejects invalid combinations",
+      () =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-pr-bodyfile-" });
+          const absFile = `${root}/abs-body.md`;
+          yield* fs.writeFileString(absFile, "# Pull Request Summary\n\nFrom abs file.\n");
+          yield* fs.writeFileString(
+            `${root}/rel-body.md`,
+            "# Pull Request Summary\n\nFrom rel file.\n",
+          );
+          const bodies: Array<string> = [];
+          const harness = yield* makeHarness({
+            thread: { ...makeThread([]), worktreePath: root },
+            git: {
+              createPullRequest: (input) =>
+                Effect.sync(() => bodies.push(input.body)).pipe(
+                  Effect.as({
+                    status: "created" as const,
+                    url: "https://github.com/t3tools/t3code/pull/43",
+                    number: 43,
+                    baseBranch: "main",
+                    headBranch: "tools",
+                    title: input.title,
+                  }),
+                ),
+            },
+          });
+          yield* harness.call("pull_request_create", { title: "Add tools", bodyFile: absFile });
+          yield* harness.call("pull_request_create", {
+            title: "Add tools",
+            bodyFile: "rel-body.md",
+          });
+          expect(bodies).toEqual([
+            "# Pull Request Summary\n\nFrom abs file.\n",
+            "# Pull Request Summary\n\nFrom rel file.\n",
+          ]);
+
+          const both = yield* Effect.flip(
+            harness.call("pull_request_create", {
+              title: "Add tools",
+              body: "inline",
+              bodyFile: absFile,
+            }),
+          );
+          expect(both.message).toContain("not both");
+
+          const neither = yield* Effect.flip(
+            harness.call("pull_request_create", { title: "Add tools" }),
+          );
+          expect(neither.message).toContain("Pass body or bodyFile");
+
+          const missing = yield* Effect.flip(
+            harness.call("pull_request_create", {
+              title: "Add tools",
+              bodyFile: `${root}/does-not-exist.md`,
+            }),
+          );
+          expect(missing.message).toContain("Could not read bodyFile");
+        }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+    );
+
     describe("pull_request_create and the repository's push hooks", () => {
       const opened = (title: string) => ({
         status: "created" as const,
@@ -2000,6 +2063,38 @@ it.layer(layerBaseSupport)("pull requests toolkit", (it) => {
           .pipe(Effect.flip);
         expect(unknown.message).toContain("No reviewer named nobody");
       }),
+    );
+
+    it.effect("updates a PR body from bodyFile and rejects both body and bodyFile", () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-pr-update-bodyfile-" });
+        const bodyPath = `${root}/updated.md`;
+        yield* fs.writeFileString(bodyPath, "# Pull Request Summary\n\nUpdated body.\n");
+        const updatedBodies: Array<string | undefined> = [];
+        const harness = yield* makeHarness({
+          thread: {
+            ...makeThread([]),
+            worktreePath: root,
+            branchPullRequest: { ...makeLink(42), projectId: PROJECT_ID },
+          },
+          pullRequests: {
+            update: (input) => Effect.sync(() => void updatedBodies.push(input.body)),
+          },
+        });
+        yield* harness.call("pull_request_update", { bodyFile: bodyPath });
+        expect(updatedBodies).toEqual(["# Pull Request Summary\n\nUpdated body.\n"]);
+
+        const both = yield* harness
+          .call("pull_request_update", { body: "inline", bodyFile: bodyPath })
+          .pipe(Effect.flip);
+        expect(both.message).toContain("not both");
+
+        const missing = yield* harness
+          .call("pull_request_update", { bodyFile: `${root}/missing.md` })
+          .pipe(Effect.flip);
+        expect(missing.message).toContain("Could not read bodyFile");
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
     );
   });
 });

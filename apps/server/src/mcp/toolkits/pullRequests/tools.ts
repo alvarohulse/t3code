@@ -161,6 +161,7 @@ export const PullRequestLocalFailure = Schema.Union([
     "push-hooks-changing",
     "push-hooks-unapproved",
     "git-failed",
+    "body-file-unreadable",
   ]),
   GitManagerFailureReason,
   GitCommandFailureReason,
@@ -177,6 +178,7 @@ const LOCAL_FAILURE_CODES = {
   "push-hooks-changing": "PullRequestPushHooksChanging",
   "push-hooks-unapproved": "PullRequestPushHooksUnapproved",
   "git-failed": "PullRequestGitFailed",
+  "body-file-unreadable": "PullRequestBodyFileUnreadable",
   "branch-missing": "PullRequestBranchMissing",
   "branch-not-checked-out": "PullRequestBranchNotCheckedOut",
   "worktree-stale": "PullRequestWorktreeStale",
@@ -787,7 +789,12 @@ const CreatePullRequestTool = Tool.make("pull_request_create", {
     environmentId: OrchestratorMcpEnvironmentTarget,
     head: Schema.optional(TrimmedNonEmptyString),
     title: TrimmedNonEmptyString,
-    body: Schema.String,
+    body: Schema.optional(Schema.String),
+    bodyFile: Schema.optional(
+      TrimmedNonEmptyString.annotate({
+        description: "Path to a file whose contents become the PR body, instead of inline body.",
+      }),
+    ),
     base: Schema.optional(TrimmedNonEmptyString),
     draft: Schema.optional(Schema.Boolean),
     private: Schema.optional(Schema.Boolean).annotate({
@@ -817,6 +824,11 @@ const UpdatePullRequestTool = Tool.make("pull_request_update", {
     ...ThreadPullRequestInput.fields,
     title: Schema.optional(TrimmedNonEmptyString),
     body: Schema.optional(Schema.String),
+    bodyFile: Schema.optional(
+      TrimmedNonEmptyString.annotate({
+        description: "Path to a file whose contents become the PR body, instead of inline body.",
+      }),
+    ),
     ready: Schema.optional(Schema.Boolean),
     state: Schema.optional(Schema.Literals(["open", "closed"])),
     addLabels: Schema.optional(UpdateNames),
